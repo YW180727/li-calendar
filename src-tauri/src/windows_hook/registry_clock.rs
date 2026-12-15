@@ -8,7 +8,7 @@ use windows::Win32::{
     Foundation::*,
     Globalization::{
         GetLocaleInfoW, LOCALE_NOUSEROVERRIDE, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
-        LOCALE_USER_DEFAULT,
+        LOCALE_STIMEFORMAT, LOCALE_USER_DEFAULT,
     },
 };
 
@@ -48,23 +48,39 @@ pub(super) unsafe fn set_registry_string(key: HKEY, name: PCWSTR, value: &HSTRIN
     );
 }
 
+/// 去掉时间格式串中的秒占位符（`:ss` / `:s`）。
+///
+/// 锁屏时钟读取 `sShortTime`，但只在整分钟边界刷新；短时间若带秒会出现「显示秒但不走」。
+/// 任务栏开启 `ShowSecondsInSystemClock` 后使用 `sTimeFormat`（长时间），仍保留秒。
+fn strip_seconds_from_time_format(time_format: &str) -> String {
+    time_format.replace(":ss", "").replace(":s", "")
+}
+
 /// 向当前用户下指定 `subkey` 写入短时间/长时间/短日期/长日期格式字符串。
 ///
 /// * `subkey` - 如 `Control Panel\\International`。
-/// * `time_part` - 写入 `sShortTime` / `sTimeFormat` / `sLongTime`。
+/// * `short_time_part` - 写入 `sShortTime`（锁屏时钟使用，通常不带秒）。
+/// * `long_time_part` - 写入 `sTimeFormat` / `sLongTime`（任务栏显示秒时使用）。
 /// * `date_part` - 为 `Some` 时同时写 `sShortDate` / `sLongDate`。
-fn write_time_date_to_registry(subkey: PCWSTR, time_part: &str, date_part: Option<&str>) {
+fn write_time_date_to_registry(
+    subkey: PCWSTR,
+    short_time_part: &str,
+    long_time_part: &str,
+    date_part: Option<&str>,
+) {
     unsafe {
         let hkey = HKEY_CURRENT_USER;
         let mut key = HKEY::default();
 
         if RegOpenKeyExW(hkey, subkey, Some(0), KEY_ALL_ACCESS, &mut key).is_ok() {
-            // 与系统控制面板一致，多写 `sTimeFormat`/`sLongTime` 避免 Win11 混用
-            let time_w = HSTRING::from(time_part);
+            // 锁屏读 `sShortTime`（不带秒，避免锁屏出现冻住的秒）；
+            // 任务栏在 `ShowSecondsInSystemClock=1` 时按 `sTimeFormat`/`sLongTime` 显示带秒时间。
+            let short_time_w = HSTRING::from(short_time_part);
+            let long_time_w = HSTRING::from(long_time_part);
 
-            set_registry_string(key, w!("sShortTime"), &time_w);
-            set_registry_string(key, w!("sTimeFormat"), &time_w);
-            set_registry_string(key, w!("sLongTime"), &time_w);
+            set_registry_string(key, w!("sShortTime"), &short_time_w);
+            set_registry_string(key, w!("sTimeFormat"), &long_time_w);
+            set_registry_string(key, w!("sLongTime"), &long_time_w);
 
             if let Some(date) = date_part {
                 let date_w = HSTRING::from(date);
@@ -213,6 +229,19 @@ pub fn disable_custom_clock() -> Result<()> {
             "HH:mm".to_string()
         };
 
+        // 系统默认长时间格式（带秒），写回 `sTimeFormat` / `sLongTime`
+        let mut long_time_buf = [0u16; 80];
+        let long_time_len = GetLocaleInfoW(
+            LOCALE_USER_DEFAULT,
+            LOCALE_STIMEFORMAT | LOCALE_NOUSEROVERRIDE,
+            Some(&mut long_time_buf),
+        );
+        let default_long_time = if long_time_len > 0 {
+            String::from_utf16_lossy(&long_time_buf[..(long_time_len - 1) as usize])
+        } else {
+            "HH:mm:ss".to_string()
+        };
+
         let mut date_buf = [0u16; 80];
         let date_len = GetLocaleInfoW(
             LOCALE_USER_DEFAULT,
@@ -234,11 +263,13 @@ pub fn disable_custom_clock() -> Result<()> {
         write_time_date_to_registry(
             w!("Control Panel\\International"),
             &default_time,
+            &default_long_time,
             Some(&default_date),
         );
         write_time_date_to_registry(
             w!("Control Panel\\International\\User Profile"),
             &default_time,
+            &default_long_time,
             Some(&default_date),
         );
 
@@ -383,15 +414,22 @@ pub fn update_system_time_format(custom_text: &str) -> Result<()> {
             (sanitized.clone(), None)
         };
 
-        println!("即将写入注册表 -> sShortTime: [{}]", time_part);
+        // 锁屏读取 `sShortTime`：去掉秒占位符，锁屏只显示时/分；`sTimeFormat` 保留完整格式供任务栏显示秒
+        let short_time_part = strip_seconds_from_time_format(&time_part);
+        println!(
+            "即将写入注册表 -> sShortTime: [{}], sTimeFormat: [{}]",
+            short_time_part, time_part
+        );
 
         write_time_date_to_registry(
             w!("Control Panel\\International"),
+            &short_time_part,
             &time_part,
             date_part.as_deref(),
         );
         write_time_date_to_registry(
             w!("Control Panel\\International\\User Profile"),
+            &short_time_part,
             &time_part,
             date_part.as_deref(),
         );
